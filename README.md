@@ -1,0 +1,144 @@
+# 哔哩哔哩漫画 API - EdgeOne Pages Flask 解决方案
+
+一个基于 Flask 的哔哩哔哩漫画（manga.bilibili.com）API 服务，部署在腾讯云 EdgeOne Pages（Makers）平台，可作为[腕上漫画](https://github.com/sf-yuzifu/bandcomic)的自定义漫画源使用。
+
+## ✨ 特性
+
+- 🔍 **搜索漫画** - 支持中文关键词分页搜索
+- 📖 **漫画详情** - 标题 / 封面 / 标签 / 章节数
+- 🖼️ **章节图片** - 自动通过 ImageToken 换取真实图片地址
+- 🎛️ **图片处理** - 支持 `width` / `quality` / `ifPNG` / `ifLVGL` 参数，适配腕上漫画 IoT 设备
+- 🍪 **Cookie 支持** - 自动转发用户上传的 bilibili Cookie（SESSDATA），用于已购买的付费章节
+- ⚡ **EdgeOne Pages 部署** - 无服务器架构
+
+## 🗂️ 项目结构
+
+```
+bilibili-manga/
+├── cloud-functions/
+│   ├── index.py          # Flask 入口 (路由 /)
+│   └── [[default]].py    # Flask 入口 (路由 /*)
+├── requirements.txt      # Python 依赖
+├── edgeone.json          # EdgeOne 配置文件
+└── README.md
+```
+
+> 注意：`cloud-functions/` 下两个入口文件内容一致，修改代码时需保持两份同步。
+
+## 🛠️ 本地开发
+
+1. **安装依赖**
+```bash
+pip install -r requirements.txt
+```
+
+2. **启动服务**
+```bash
+python cloud-functions/index.py
+```
+
+或使用 EdgeOne CLI 模拟线上环境：
+
+```bash
+npm i -g edgeone
+edgeone pages dev
+```
+
+## 🚀 EdgeOne Pages 部署
+
+1. Fork 或克隆此仓库
+2. 在 EdgeOne Makers 控制台导入 Git 仓库（Importing a Git Repository）
+3. **区域**：哔哩哔哩漫画为国内服务，使用默认区域即可，无需像 jmcomic 源那样指定海外区域
+4. **超时**：`edgeone.json` 已配置 `maxDuration: 120`
+5. **公网地址**：API 返回中的 URL 会依次尝试 `PUBLIC_URL` 环境变量 → `X-Forwarded-Host/X-Forwarded-Proto` 请求头 → `Host` 还原公网地址。部署后访问 `https://your-project.edgeone.app/debug/headers` 检查 `resolved_api_url` 是否为公网域名；若仍解析为内部域名，请在项目环境变量中配置 `PUBLIC_URL=https://your-project.edgeone.app`（不带结尾 `/`）
+
+## 📖 API 文档
+
+基础URL: `https://your-project.edgeone.app`
+
+### 漫画源配置
+
+```
+GET /config
+```
+
+腕上漫画同步器通过该接口获取漫画源配置。
+
+### 诊断
+
+```
+GET /debug/headers
+```
+
+回显请求头与解析出的公网地址，用于排查部署环境的 Host 透传。
+
+### 搜索漫画
+
+```
+GET /search/<keyword>/<page>
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| `keyword` | 搜索关键词（URL 编码中文亦可） |
+| `page` | 页码，从 1 开始 |
+
+### 漫画详情
+
+```
+GET /album/<comic_id>
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| `comic_id` | 漫画 ID（即 bilibili 漫画详情页 `mcxxxxx` 中的数字） |
+
+### 漫画封面
+
+```
+GET /album/<comic_id>/cover?width=80&quality=50
+```
+
+### 章节图片列表
+
+```
+GET /photo/<comic_id>/chapter/<chapter>
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| `comic_id` | 漫画 ID |
+| `chapter` | 章节序号，从 1 开始（按 `ord` 升序） |
+
+### 图片代理
+
+```
+GET /image/proxy?url=<image_url>&width=600&quality=50&ifPNG=1&ifLVGL=1
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| `url` | 图片地址（仅限 bilibili 图床） |
+| `width` | 目标宽度，默认 600 |
+| `quality` | JPEG 质量 / PNG 量化，1-100 |
+| `ifPNG` | 为 `1` 时返回 PNG |
+| `ifLVGL` | 为 `1` 时返回 LVGL 预解码二进制（优先级高于 ifPNG） |
+
+## 🍪 付费章节与 Cookie
+
+- 免费章节无需登录即可阅读。
+- 付费章节需要先在 bilibili 漫画购买，然后通过 AstroBox 腕上漫画同步器上传你在 manga.bilibili.com 的 Cookie（需包含 `SESSDATA`）。API 会自动转发该 Cookie。
+- ⚠️ 已知的 bilibili 付费章节图片经过切片加密（`hit_encrpyt=true`），目前直接返回原始数据，暂不支持本地还原。
+
+## 🔧 实现说明
+
+- 所有 twirp 请求都会先从 `https://api.bilibili.com/x/frontend/finger/spi` 获取 `buvid3/buvid4` 指纹 Cookie（带 6 小时缓存，`code 99` 时自动刷新重试）。
+- 搜索接口使用 WEB 风格参数（`device=pc&platform=web`），详情 / 图片索引 / 图片 token 接口使用 APP 风格参数（`mobi_app=android_comic`）。
+
+## ⚠️ 免责声明
+
+本项目仅用于学习和研究目的，请勿用于商业用途。漫画内容版权归哔哩哔哩漫画及原作者所有，请支持正版。使用者应对其行为负责，作者不承担任何法律责任。
+
+## 📄 许可证
+
+MIT License
