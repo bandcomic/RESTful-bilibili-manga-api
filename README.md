@@ -110,19 +110,23 @@ GET /photo/<comic_id>/chapter/<chapter>
 | `comic_id` | 漫画 ID |
 | `chapter` | 章节序号，从 1 开始（按 `ord` 升序） |
 
-### 图片代理
+返回的 `images[].url` 为路径式图片地址，形如 `/photo/<comic_id>/chapter/<chapter>/<page>.jpg`。
+
+### 单页图片
 
 ```
-GET /image/proxy?url=<image_url>&width=600&quality=50&ifPNG=1&ifLVGL=1
+GET /photo/<comic_id>/chapter/<chapter>/<page>.jpg?width=600&quality=50&ifPNG=1&ifLVGL=1
 ```
 
 | 参数 | 说明 |
 | --- | --- |
-| `url` | 图片地址（仅限 bilibili 图床） |
+| `page` | 页码，从 1 开始 |
 | `width` | 目标宽度，默认 600 |
 | `quality` | JPEG 质量 / PNG 量化，1-100 |
 | `ifPNG` | 为 `1` 时返回 PNG |
 | `ifLVGL` | 为 `1` 时返回 LVGL 预解码二进制（优先级高于 ifPNG） |
+
+图片真实地址（含 token）由服务端缓存 30 分钟，过期后逐页请求时自动重新换取，无需客户端关心 token 时效。
 
 ## 🍪 付费章节与 Cookie
 

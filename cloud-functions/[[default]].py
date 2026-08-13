@@ -1,4 +1,3 @@
-import base64
 import json
 import logging
 import os
@@ -165,25 +164,6 @@ def get_api_url():
     return f"{proto}://{host}"
 
 
-def encode_image_url(url: str) -> str:
-    """将图片地址编码为 base64url。
-
-    bilibili 图片地址带有 ?token=xxx&ts=yyy 查询参数，若直接作为
-    ?url=<percent-encoded> 嵌套传递，部分 Serverless 网关（EdgeOne）
-    会解码 QUERY_STRING，导致内部的 &ts= 被拆散成顶层参数、token 丢失。
-    base64url 字符集不含 % & = + /，无论如何解码都能原样保留。
-    """
-    return base64.urlsafe_b64encode(url.encode("utf-8")).decode("ascii").rstrip("=")
-
-
-def decode_image_url(value: str) -> str:
-    """还原图片地址：兼容明文 URL 与 base64url 编码两种形式"""
-    if "://" in value:
-        return value
-    padding = "=" * (-len(value) % 4)
-    return base64.urlsafe_b64decode(value + padding).decode("utf-8")
-
-
 def decode_search_value(value: str) -> str:
     """判断并解码搜索值，如果是 URL 编码则解码"""
     url_encoded_pattern = r"%[0-9A-Fa-f]{2}"
@@ -339,6 +319,100 @@ def get_sorted_ep_list(detail: dict):
     """ep_list 默认最新章节在前，按 ord 升序排序"""
     eps = detail.get("ep_list") or []
     return sorted(eps, key=lambda e: e.get("ord", 0))
+
+
+class ApiError(Exception):
+    """上游业务错误，status 为返回给客户端的 HTTP 状态码"""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+# 章节图片地址缓存：图片真实地址带 token 且有时效，
+# 阅读页逐页请求时优先命中缓存，过期后自动重新换取新 token
+_chapter_cache = {}
+_chapter_cache_lock = Lock()
+CHAPTER_CACHE_TTL = 30 * 60
+
+
+def resolve_chapter_images(item_id: int, chapter: int):
+    """解析某章节全部图片的真实地址，返回 (title, [complete_url, ...])"""
+    key = (item_id, chapter)
+    now = time.time()
+    with _chapter_cache_lock:
+        hit = _chapter_cache.get(key)
+        if hit and hit[0] > now:
+            return hit[1], hit[2]
+
+    detail, err = get_comic_detail(item_id)
+    if detail is None:
+        raise ApiError(404, err)
+
+    ep_list = get_sorted_ep_list(detail)
+    if chapter < 1 or chapter > len(ep_list):
+        raise ApiError(404, "Chapter not found")
+
+    ep = ep_list[chapter - 1]
+
+    idx = bili_post("/twirp/comic.v1.Comic/GetImageIndex", {"epId": ep["id"]})
+    if idx.get("code") != 0 or not idx.get("data"):
+        msg = idx.get("msg") or "GetImageIndex failed"
+        if "need buy" in msg:
+            raise ApiError(403, "该章节为付费章节，请购买后通过同步器上传 bilibili Cookie")
+        raise ApiError(500, msg)
+
+    images = idx["data"].get("images") or []
+    paths = [img["path"] for img in images if img.get("path")]
+
+    # 通过 ImageToken 批量换取完整图片 URL（mangav4 加密路径 => 真实 URL）
+    complete_urls = []
+    batch_size = 50
+    for i in range(0, len(paths), batch_size):
+        batch = paths[i : i + batch_size]
+        tok = bili_post("/twirp/comic.v1.Comic/ImageToken", {"urls": json.dumps(batch)})
+        if tok.get("code") != 0:
+            raise ApiError(500, tok.get("msg") or "ImageToken failed")
+        for t in tok.get("data") or []:
+            url = t.get("complete_url") or (
+                t.get("url", "") + "?token=" + t.get("token", "")
+            )
+            complete_urls.append(url)
+
+    title = ep.get("title") or ep.get("short_title") or f"Chapter {chapter}"
+
+    with _chapter_cache_lock:
+        for k in [k for k, v in _chapter_cache.items() if v[0] <= now]:
+            del _chapter_cache[k]
+        _chapter_cache[key] = (now + CHAPTER_CACHE_TTL, title, complete_urls)
+
+    return title, complete_urls
+
+
+def build_page_image_response(image, filename_base: str):
+    """正文图片统一处理：缩放 -> LVGL / PNG / JPEG"""
+    target_width = int(request.args.get("width", 600))
+    quality = int(request.args.get("quality", 50))
+
+    # 等比例缩放（原图小于目标宽度时保持原尺寸）
+    if image.size[0] > target_width:
+        width_percent = target_width / float(image.size[0])
+        target_height = int(float(image.size[1]) * float(width_percent))
+        image = image.resize((target_width, target_height), Image.Resampling.LANCZOS)
+
+    if is_truthy_arg("ifLVGL"):
+        output_buffer = _convert_to_lvgl8(image)
+        return Response(
+            output_buffer.getvalue(),
+            mimetype="application/octet-stream",
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "Content-Type": "application/octet-stream",
+            },
+        )
+
+    return build_image_response(image, filename_base, quality)
 
 
 @app.get("/")
@@ -498,113 +572,40 @@ def get_search(value, client_page=1):
 @app.get("/photo/<int:item_id>/chapter/<int:chapter>")
 def get_photo_chapter(item_id: int, chapter: int = 1):
     try:
-        detail, err = get_comic_detail(item_id)
-        if detail is None:
-            return jsonify({"code": 404, "message": err}), 404
-
-        ep_list = get_sorted_ep_list(detail)
-        if chapter < 1 or chapter > len(ep_list):
-            return jsonify({"code": 404, "message": "Chapter not found"}), 404
-
-        ep = ep_list[chapter - 1]
-
-        idx = bili_post("/twirp/comic.v1.Comic/GetImageIndex", {"epId": ep["id"]})
-        if idx.get("code") != 0 or not idx.get("data"):
-            msg = idx.get("msg") or "GetImageIndex failed"
-            if "need buy" in msg:
-                return (
-                    jsonify(
-                        {
-                            "code": 403,
-                            "message": "该章节为付费章节，请购买后通过同步器上传 bilibili Cookie",
-                        }
-                    ),
-                    403,
-                )
-            return jsonify({"code": 500, "message": msg}), 500
-
-        images = idx["data"].get("images") or []
-        paths = [img["path"] for img in images if img.get("path")]
-
-        # 通过 ImageToken 批量换取完整图片 URL（mangav4 加密路径 => 真实 URL）
-        complete_urls = []
-        batch_size = 50
-        for i in range(0, len(paths), batch_size):
-            batch = paths[i : i + batch_size]
-            tok = bili_post(
-                "/twirp/comic.v1.Comic/ImageToken", {"urls": json.dumps(batch)}
-            )
-            if tok.get("code") != 0:
-                return (
-                    jsonify(
-                        {"code": 500, "message": tok.get("msg") or "ImageToken failed"}
-                    ),
-                    500,
-                )
-            for t in tok.get("data") or []:
-                url = t.get("complete_url") or (
-                    t.get("url", "") + "?token=" + t.get("token", "")
-                )
-                complete_urls.append(url)
+        title, complete_urls = resolve_chapter_images(item_id, chapter)
 
         api_url = get_api_url()
         out_images = [
-            {"url": f"{api_url}/image/proxy?url={encode_image_url(u)}"}
-            for u in complete_urls
+            {"url": f"{api_url}/photo/{item_id}/chapter/{chapter}/{page}.jpg"}
+            for page in range(1, len(complete_urls) + 1)
         ]
 
-        title = ep.get("title") or ep.get("short_title") or f"Chapter {chapter}"
         return jsonify({"title": title, "images": out_images})
 
+    except ApiError as e:
+        return jsonify({"code": e.status, "message": e.message}), e.status
     except Exception as e:
         return jsonify({"code": 500, "message": str(e)}), 500
 
 
-@app.get("/image/proxy")
-def image_proxy():
-    """图片代理接口，处理图片尺寸和质量"""
+@app.get("/photo/<int:item_id>/chapter/<int:chapter>/<path:page>")
+def get_photo_page(item_id: int, chapter: int, page: str):
+    """章节单页图片，格式 /photo/<id>/chapter/<chapter>/<page>.jpg"""
     try:
-        image_url = request.args.get("url")
-        if not image_url:
-            return jsonify({"code": 400, "message": "缺少 url 参数"}), 400
+        m = re.match(r"^(\d+)", page or "")
+        if not m:
+            return jsonify({"code": 400, "message": "无效的页码"}), 400
+        page_num = int(m.group(1))
 
-        try:
-            image_url = decode_image_url(image_url)
-        except Exception:
-            return jsonify({"code": 400, "message": "url 参数无效"}), 400
+        title, complete_urls = resolve_chapter_images(item_id, chapter)
+        if page_num < 1 or page_num > len(complete_urls):
+            return jsonify({"code": 404, "message": "Page not found"}), 404
 
-        # 只允许代理 bilibili 图床，防止滥用
-        if "hdslb.com" not in image_url and "bilibili" not in image_url:
-            return jsonify({"code": 400, "message": "不允许的图片地址"}), 400
+        image = fetch_image(complete_urls[page_num - 1])
+        return build_page_image_response(image, f"{item_id}_{chapter}_{page_num}")
 
-        target_width = int(request.args.get("width", 600))
-        quality = int(request.args.get("quality", 50))
-
-        original_image = fetch_image(image_url)
-
-        # 等比例缩放（原图小于目标宽度时保持原尺寸）
-        if original_image.size[0] > target_width:
-            width_percent = target_width / float(original_image.size[0])
-            target_height = int(float(original_image.size[1]) * float(width_percent))
-            resized_image = original_image.resize(
-                (target_width, target_height), Image.Resampling.LANCZOS
-            )
-        else:
-            resized_image = original_image
-
-        if is_truthy_arg("ifLVGL"):
-            output_buffer = _convert_to_lvgl8(resized_image)
-            return Response(
-                output_buffer.getvalue(),
-                mimetype="application/octet-stream",
-                headers={
-                    "Cache-Control": "public, max-age=86400",
-                    "Content-Type": "application/octet-stream",
-                },
-            )
-
-        return build_image_response(resized_image, "image", quality)
-
+    except ApiError as e:
+        return jsonify({"code": e.status, "message": e.message}), e.status
     except Exception as e:
         logging.error(f"图片处理失败: {str(e)}")
         return jsonify({"code": 500, "message": f"图片处理失败: {str(e)}"}), 500
