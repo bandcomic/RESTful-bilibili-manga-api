@@ -135,13 +135,17 @@ def bili_post(path, body, style="app", retry=True):
 def get_api_url():
     """获取对外可访问的 API 基础地址。
 
-    Serverless 网关（EdgeOne 等）调用函数时会改写 Host 为内部域名，
-    依次尝试 X-Forwarded-Host / Forwarded / Host 还原公网地址。
-    也可用环境变量 PUBLIC_URL 强制指定（如 https://your-app.edgeone.app）。
+    EdgeOne Pages 会将 Host 改写为内部 SCF 域名，
+    原始访问域名通过 Eo-Pages-Host 请求头透传（平台强制 HTTPS）。
+    优先级：PUBLIC_URL 环境变量 > Eo-Pages-Host > X-Forwarded-* > Forwarded > Host。
     """
     public = os.environ.get("PUBLIC_URL")
     if public:
         return public.rstrip("/")
+
+    eo_host = request.headers.get("Eo-Pages-Host", "").strip()
+    if eo_host:
+        return f"https://{eo_host}"
 
     host = request.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
     proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip()

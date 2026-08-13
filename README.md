@@ -50,7 +50,7 @@ edgeone pages dev
 2. 在 EdgeOne Makers 控制台导入 Git 仓库（Importing a Git Repository）
 3. **区域**：哔哩哔哩漫画为国内服务，使用默认区域即可，无需像 jmcomic 源那样指定海外区域
 4. **超时**：`edgeone.json` 已配置 `maxDuration: 120`
-5. **公网地址**：API 返回中的 URL 会依次尝试 `PUBLIC_URL` 环境变量 → `X-Forwarded-Host/X-Forwarded-Proto` 请求头 → `Host` 还原公网地址。部署后访问 `https://your-project.edgeone.app/debug/headers` 检查 `resolved_api_url` 是否为公网域名；若仍解析为内部域名，请在项目环境变量中配置 `PUBLIC_URL=https://your-project.edgeone.app`（不带结尾 `/`）
+5. **公网地址**：EdgeOne Pages 调用函数时会把 `Host` 改写为内部 SCF 域名，原始访问域名通过 `Eo-Pages-Host` 请求头透传（平台强制 HTTPS），本服务已自动识别。优先级为 `PUBLIC_URL` 环境变量 > `Eo-Pages-Host` > `X-Forwarded-*` > `Host`。部署后访问 `https://your-domain/debug/headers` 可检查 `resolved_api_url` 是否正确；若仍不对，请在项目环境变量中配置 `PUBLIC_URL=https://your-domain`（不带结尾 `/`）
 
 ## 📖 API 文档
 
