@@ -297,7 +297,7 @@ def _convert_to_lvgl8(image):
 
 
 def fetch_image(image_url: str) -> Image.Image:
-    """下载 bilibili 漫画图片并返回 PIL Image"""
+    """下载 bilibili 漫画图片并返回 PIL Image（带 cpx 参数的内容自动 AES 解密）"""
     resp = requests.get(
         https_url(image_url),
         headers={
@@ -308,7 +308,56 @@ def fetch_image(image_url: str) -> Image.Image:
     )
     if resp.status_code != 200:
         raise RuntimeError(f"图片下载失败: {resp.status_code}")
-    return Image.open(BytesIO(resp.content))
+    data = maybe_decrypt_cpx_image(resp.content, image_url)
+    return Image.open(BytesIO(data))
+
+
+def maybe_decrypt_cpx_image(data: bytes, image_url: str) -> bytes:
+    """图片 URL 含 cpx 参数时，图片数据为 AES-CBC 加密，按约定格式解密还原。
+
+    数据格式: [0]=标志位(1) [1:5]=大端data_length [5:5+data_length]=加密内容
+              [5+data_length:]=AES密钥；IV 由 cpx 参数 base64 解码后取 [60:76]。
+    内容超过 20496 字节时仅前 20496 字节加密，其余为明文拼接。
+    """
+    from urllib.parse import parse_qs, urlparse
+
+    cpx = parse_qs(urlparse(image_url).query).get("cpx", [None])[0]
+    if not cpx:
+        return data
+
+    # 已是合法图片则直接返回
+    try:
+        Image.open(BytesIO(data)).verify()
+        return data
+    except Exception:
+        pass
+
+    try:
+        if len(data) < 5 or data[0] != 1:
+            return data
+        data_length = int.from_bytes(data[1:5], "big")
+        if data_length + 5 > len(data):
+            return data
+
+        import base64
+
+        from Crypto.Cipher import AES
+
+        iv = base64.b64decode(unquote(cpx))[60:76]
+        key = data[data_length + 5:]
+        content = data[5:data_length + 5]
+
+        cipher = AES.new(key, AES.MODE_CBC, iv)
+        head = content[:20496]
+        decrypted = cipher.decrypt(head)
+        # 去除 PKCS7 填充
+        pad = decrypted[-1]
+        if 1 <= pad <= 16:
+            decrypted = decrypted[:-pad]
+        return decrypted + content[20496:]
+    except Exception as e:
+        logging.warning(f"cpx 图片解密失败: {e}")
+        return data
 
 
 def get_comic_detail(item_id: int):
@@ -435,6 +484,45 @@ def debug_headers():
             "headers": {k: v for k, v in request.headers.items()},
         }
     )
+
+
+@app.get("/debug/cpx-image")
+def debug_cpx_image():
+    """生成测试图 -> 按 cpx 格式 AES-CBC 加密 -> 走解密流程 -> 返回解密后的图。
+    浏览器访问能看到 "CPX DECRYPT OK" 字样即说明 cpx 解密链路正常。"""
+    import base64
+    import os
+
+    from Crypto.Cipher import AES
+    from PIL import ImageDraw
+
+    # 1. 生成测试图
+    image = Image.new("RGB", (360, 240), (35, 90, 190))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((10, 10, 350, 230), outline=(255, 255, 255), width=3)
+    draw.text((60, 110), "CPX DECRYPT OK", fill=(255, 255, 255))
+    buf = BytesIO()
+    image.save(buf, "JPEG", quality=90)
+    plain = buf.getvalue()
+
+    # 2. 按 bilibili cpx 格式加密：标志位+长度+AES-CBC内容+尾部密钥
+    key = os.urandom(16)
+    iv = os.urandom(16)
+    pad_len = 16 - (len(plain) % 16)
+    padded = plain + bytes([pad_len]) * pad_len
+    encrypted = AES.new(key, AES.MODE_CBC, iv).encrypt(padded)
+    blob = bytes([1]) + len(encrypted).to_bytes(4, "big") + encrypted + key
+    # 真实场景中 cpx 在 URL 里是 percent-encode 过的
+    from urllib.parse import quote as urlquote
+
+    cpx = urlquote(base64.b64encode(b"A" * 60 + iv + b"B" * 8).decode(), safe="")
+
+    # 3. 走生产解密流程
+    decrypted = maybe_decrypt_cpx_image(
+        blob, f"https://manga.hdslb.com/bfs/manga/test.jpg?token=x&cpx={cpx}"
+    )
+    result = Image.open(BytesIO(decrypted))
+    return build_image_response(result, "cpx_test", 90)
 
 
 @app.get("/config")

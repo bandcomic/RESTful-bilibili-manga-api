@@ -132,7 +132,8 @@ GET /photo/<comic_id>/chapter/<chapter>/<page>.jpg?width=600&quality=50&ifPNG=1&
 
 - 免费章节无需登录即可阅读。
 - 付费章节需要先在 bilibili 漫画购买，然后通过 AstroBox 腕上漫画同步器上传你在 manga.bilibili.com 的 Cookie（需包含 `SESSDATA`）。API 会自动转发该 Cookie。
-- ⚠️ 已知的 bilibili 付费章节图片经过切片加密（`hit_encrpyt=true`），目前直接返回原始数据，暂不支持本地还原。
+- 已购章节的图片大多为普通 JPEG，可直接阅读。
+- 少数图片地址带 `cpx` 参数的内容经 AES-CBC 加密（IV 藏于 `cpx` 参数、密钥附于数据尾部），服务端已支持自动解密还原，无需额外配置。
 
 ## 🔧 实现说明
 
