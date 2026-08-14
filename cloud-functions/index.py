@@ -9,7 +9,7 @@ from threading import Lock
 from urllib.parse import unquote, urlencode
 
 import requests
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, g, jsonify, request
 from PIL import Image
 
 app = Flask(__name__)
@@ -92,7 +92,7 @@ def refresh_buvid(force=False):
             logging.warning(f"获取 buvid 失败: {e}")
 
 
-def build_cookie():
+def build_cookie(allow_user=True):
     """拼装请求 bilibili 所需的 Cookie：buvid + 用户上传的 Cookie（如 SESSDATA）"""
     refresh_buvid()
     parts = []
@@ -100,33 +100,86 @@ def build_cookie():
         parts.append(f"buvid3={_buvid_cache['b3']}")
     if _buvid_cache["b4"]:
         parts.append(f"buvid4={_buvid_cache['b4']}")
-    user_cookie = request.headers.get("Cookie")
-    if user_cookie:
-        parts.append(user_cookie)
+    if allow_user:
+        user_cookie = request.headers.get("Cookie")
+        if user_cookie:
+            parts.append(user_cookie)
     return "; ".join(parts)
 
 
+# 失效用户 Cookie 黑名单：bilibili 对无效 SESSDATA 会返回 internal 错误，
+# 标记后短期内直接跳过，避免每个请求都白付一次失败开销
+_bad_cookies = {}
+_bad_cookies_lock = Lock()
+BAD_COOKIE_TTL = 10 * 60
+
+
+def _cookie_id(cookie: str) -> str:
+    import hashlib
+
+    return hashlib.md5(cookie.encode("utf-8")).hexdigest()
+
+
+def is_bad_cookie(cookie) -> bool:
+    if not cookie:
+        return False
+    key = _cookie_id(cookie)
+    now = time.time()
+    with _bad_cookies_lock:
+        ts = _bad_cookies.get(key)
+        if ts and now - ts < BAD_COOKIE_TTL:
+            return True
+        if ts:
+            del _bad_cookies[key]
+    return False
+
+
+def mark_bad_cookie(cookie: str):
+    now = time.time()
+    with _bad_cookies_lock:
+        for k in [k for k, v in _bad_cookies.items() if now - v >= BAD_COOKIE_TTL]:
+            del _bad_cookies[k]
+        _bad_cookies[_cookie_id(cookie)] = now
+
+
 def bili_post(path, body, style="app", retry=True):
-    """调用 bilibili 漫画 twirp 接口，自动携带 buvid 与用户 Cookie"""
+    """调用 bilibili 漫画 twirp 接口，自动携带 buvid 与用户 Cookie。
+
+    用户 Cookie 失效（SESSDATA 过期等）导致 internal 错误时，
+    自动降级为匿名态重试，保证免费内容不受影响。
+    """
     query = {"ts": int(time.time())}
     query.update(APP_QUERY if style == "app" else WEB_QUERY)
     url = f"{MANGA_HOST}{path}?{urlencode(query)}"
     headers = {
         "User-Agent": BILI_UA,
         "Content-Type": "application/json",
-        "Cookie": build_cookie(),
     }
     if style == "web":
         headers["Origin"] = MANGA_HOST
         headers["Referer"] = MANGA_HOST + "/"
 
+    user_cookie = request.headers.get("Cookie")
+    attach_user = bool(user_cookie) and not is_bad_cookie(user_cookie)
+
+    headers["Cookie"] = build_cookie(attach_user)
     resp = requests.post(url, json=body, headers=headers, timeout=20)
     data = resp.json()
+
+    # 用户 Cookie 失效 -> 标记并回退匿名态重试一次
+    if data.get("code") == "internal" and attach_user:
+        mark_bad_cookie(user_cookie)
+        g.cookie_fallback = True
+        headers["Cookie"] = build_cookie(False)
+        resp = requests.post(url, json=body, headers=headers, timeout=20)
+        data = resp.json()
 
     # code 99 多为风控指纹失效，刷新 buvid 重试一次
     if retry and data.get("code") == 99:
         refresh_buvid(force=True)
-        headers["Cookie"] = build_cookie()
+        headers["Cookie"] = build_cookie(
+            bool(user_cookie) and not is_bad_cookie(user_cookie)
+        )
         resp = requests.post(url, json=body, headers=headers, timeout=20)
         data = resp.json()
     return data
@@ -384,7 +437,9 @@ class ApiError(Exception):
 
 
 # 章节图片地址缓存：图片真实地址带 token 且有时效，
-# 阅读页逐页请求时优先命中缓存，过期后自动重新换取新 token
+# 阅读页逐页请求时优先命中缓存，过期后自动重新换取新 token。
+# 注意：带用户 Cookie 的请求不读也不写缓存——
+# 否则付费章节的解析结果会被无 Cookie 的用户共享命中，造成付费内容泄露。
 _chapter_cache = {}
 _chapter_cache_lock = Lock()
 CHAPTER_CACHE_TTL = 30 * 60
@@ -394,10 +449,13 @@ def resolve_chapter_images(item_id: int, chapter: int):
     """解析某章节全部图片的真实地址，返回 (title, [complete_url, ...])"""
     key = (item_id, chapter)
     now = time.time()
-    with _chapter_cache_lock:
-        hit = _chapter_cache.get(key)
-        if hit and hit[0] > now:
-            return hit[1], hit[2]
+    use_cache = not request.headers.get("Cookie")
+
+    if use_cache:
+        with _chapter_cache_lock:
+            hit = _chapter_cache.get(key)
+            if hit and hit[0] > now:
+                return hit[1], hit[2]
 
     detail, err = get_comic_detail(item_id)
     if detail is None:
@@ -413,6 +471,16 @@ def resolve_chapter_images(item_id: int, chapter: int):
     if idx.get("code") != 0 or not idx.get("data"):
         msg = idx.get("msg") or "GetImageIndex failed"
         if "need buy" in msg:
+            user_cookie = request.headers.get("Cookie")
+            cookie_invalid = getattr(g, "cookie_fallback", False) or (
+                user_cookie and is_bad_cookie(user_cookie)
+            )
+            if cookie_invalid:
+                raise ApiError(
+                    403,
+                    "登录态已失效（SESSDATA 过期），请重新上传 bilibili Cookie；"
+                    "若尚未购买该章节，请先在 bilibili 漫画购买",
+                )
             raise ApiError(403, "该章节为付费章节，请购买后通过同步器上传 bilibili Cookie")
         raise ApiError(500, msg)
 
@@ -435,10 +503,11 @@ def resolve_chapter_images(item_id: int, chapter: int):
 
     title = ep.get("title") or ep.get("short_title") or f"Chapter {chapter}"
 
-    with _chapter_cache_lock:
-        for k in [k for k, v in _chapter_cache.items() if v[0] <= now]:
-            del _chapter_cache[k]
-        _chapter_cache[key] = (now + CHAPTER_CACHE_TTL, title, complete_urls)
+    if use_cache:
+        with _chapter_cache_lock:
+            for k in [k for k, v in _chapter_cache.items() if v[0] <= now]:
+                del _chapter_cache[k]
+            _chapter_cache[key] = (now + CHAPTER_CACHE_TTL, title, complete_urls)
 
     return title, complete_urls
 
@@ -626,6 +695,16 @@ def get_search(value, client_page=1):
             style="web",
         )
         if data.get("code") != 0:
+            if data.get("code") == 503:
+                return (
+                    jsonify(
+                        {
+                            "code": 429,
+                            "message": "搜索频率受限，请稍后再试（上传 bilibili Cookie 可解除限制）",
+                        }
+                    ),
+                    429,
+                )
             return (
                 jsonify({"code": 500, "message": data.get("msg") or "Search failed"}),
                 500,

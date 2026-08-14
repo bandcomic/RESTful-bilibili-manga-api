@@ -134,6 +134,9 @@ GET /photo/<comic_id>/chapter/<chapter>/<page>.jpg?width=600&quality=50&ifPNG=1&
 - 付费章节需要先在 bilibili 漫画购买，然后通过 AstroBox 腕上漫画同步器上传你在 manga.bilibili.com 的 Cookie（需包含 `SESSDATA`）。API 会自动转发该 Cookie。
 - 已购章节的图片大多为普通 JPEG，可直接阅读。
 - 少数图片地址带 `cpx` 参数的内容经 AES-CBC 加密（IV 藏于 `cpx` 参数、密钥附于数据尾部），服务端已支持自动解密还原，无需额外配置。
+- 🔒 **缓存安全**：带 Cookie 的请求不会读写章节图片缓存，付费内容解析结果绝不会泄露给无 Cookie 的用户。
+- ♻️ **失效自动回退**：`SESSDATA` 过期/无效时，服务端自动降级为匿名态重试，免费内容不受影响；访问付费章节会返回 403 并提示重新上传 Cookie。失效 Cookie 会缓存 10 分钟避免重复开销。
+- ⚠️ **搜索限流**：bilibili 对匿名搜索有频率限制（`search limit! need login.`），触发后返回 429，上传 Cookie 可解除限制。
 
 ## 🔧 实现说明
 
