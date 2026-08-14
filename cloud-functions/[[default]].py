@@ -413,12 +413,36 @@ def maybe_decrypt_cpx_image(data: bytes, image_url: str) -> bytes:
         return data
 
 
+# 漫画详情缓存：详情被详情/列表/单页/封面多个路由复用，短 TTL 缓存
+# 可显著减少上游调用。带用户 Cookie 的请求不读也不写（防付费信息泄露）。
+_detail_cache = {}
+_detail_cache_lock = Lock()
+DETAIL_CACHE_TTL = 10 * 60
+
+
 def get_comic_detail(item_id: int):
-    """获取漫画详情（APP 风格参数），失败返回 None"""
+    """获取漫画详情（APP 风格参数），失败返回 (None, 错误信息)"""
+    now = time.time()
+    use_cache = not request.headers.get("Cookie")
+
+    if use_cache:
+        with _detail_cache_lock:
+            hit = _detail_cache.get(item_id)
+            if hit and hit[0] > now:
+                return hit[1], None
+
     data = bili_post("/twirp/comic.v1.Comic/ComicDetail", {"comicId": item_id})
     if data.get("code") != 0 or not data.get("data"):
         return None, data.get("msg") or "Comic not found"
-    return data["data"], None
+
+    detail = data["data"]
+    if use_cache:
+        with _detail_cache_lock:
+            for k in [k for k, v in _detail_cache.items() if v[0] <= now]:
+                del _detail_cache[k]
+            _detail_cache[item_id] = (now + DETAIL_CACHE_TTL, detail)
+
+    return detail, None
 
 
 def get_sorted_ep_list(detail: dict):
@@ -436,8 +460,8 @@ class ApiError(Exception):
         self.message = message
 
 
-# 章节图片地址缓存：图片真实地址带 token 且有时效，
-# 阅读页逐页请求时优先命中缓存，过期后自动重新换取新 token。
+# 章节图片路径缓存：缓存的是 GetImageIndex 返回的图片路径（mangav4 路径，
+# 为稳定标识、不含 token、不过期）；token 在逐页请求时才实时换取。
 # 注意：带用户 Cookie 的请求不读也不写缓存——
 # 否则付费章节的解析结果会被无 Cookie 的用户共享命中，造成付费内容泄露。
 _chapter_cache = {}
@@ -445,8 +469,8 @@ _chapter_cache_lock = Lock()
 CHAPTER_CACHE_TTL = 30 * 60
 
 
-def resolve_chapter_images(item_id: int, chapter: int):
-    """解析某章节全部图片的真实地址，返回 (title, [complete_url, ...])"""
+def resolve_chapter_paths(item_id: int, chapter: int):
+    """解析某章节的图片路径列表（不含 token），返回 (title, [path, ...])"""
     key = (item_id, chapter)
     now = time.time()
     use_cache = not request.headers.get("Cookie")
@@ -487,29 +511,24 @@ def resolve_chapter_images(item_id: int, chapter: int):
     images = idx["data"].get("images") or []
     paths = [img["path"] for img in images if img.get("path")]
 
-    # 通过 ImageToken 批量换取完整图片 URL（mangav4 加密路径 => 真实 URL）
-    complete_urls = []
-    batch_size = 50
-    for i in range(0, len(paths), batch_size):
-        batch = paths[i : i + batch_size]
-        tok = bili_post("/twirp/comic.v1.Comic/ImageToken", {"urls": json.dumps(batch)})
-        if tok.get("code") != 0:
-            raise ApiError(500, tok.get("msg") or "ImageToken failed")
-        for t in tok.get("data") or []:
-            url = t.get("complete_url") or (
-                t.get("url", "") + "?token=" + t.get("token", "")
-            )
-            complete_urls.append(url)
-
     title = ep.get("title") or ep.get("short_title") or f"Chapter {chapter}"
 
     if use_cache:
         with _chapter_cache_lock:
             for k in [k for k, v in _chapter_cache.items() if v[0] <= now]:
                 del _chapter_cache[k]
-            _chapter_cache[key] = (now + CHAPTER_CACHE_TTL, title, complete_urls)
+            _chapter_cache[key] = (now + CHAPTER_CACHE_TTL, title, paths)
 
-    return title, complete_urls
+    return title, paths
+
+
+def get_image_url_by_path(path: str) -> str:
+    """用 ImageToken 将单个 mangav4 路径实时换成带 token 的真实图片地址"""
+    tok = bili_post("/twirp/comic.v1.Comic/ImageToken", {"urls": json.dumps([path])})
+    if tok.get("code") != 0 or not tok.get("data"):
+        raise ApiError(500, tok.get("msg") or "ImageToken failed")
+    t = tok["data"][0]
+    return t.get("complete_url") or (t.get("url", "") + "?token=" + t.get("token", ""))
 
 
 def build_page_image_response(image, filename_base: str):
@@ -743,12 +762,14 @@ def get_search(value, client_page=1):
 @app.get("/photo/<int:item_id>/chapter/<int:chapter>")
 def get_photo_chapter(item_id: int, chapter: int = 1):
     try:
-        title, complete_urls = resolve_chapter_images(item_id, chapter)
+        # 列表只需图片数量生成编号 URL，无需换取 token（惰性 token：
+        # token 在逐页请求时才实时换取，既省上游调用又免疫 token 过期）
+        title, paths = resolve_chapter_paths(item_id, chapter)
 
         api_url = get_api_url()
         out_images = [
             {"url": f"{api_url}/photo/{item_id}/chapter/{chapter}/{page}.jpg"}
-            for page in range(1, len(complete_urls) + 1)
+            for page in range(1, len(paths) + 1)
         ]
 
         return jsonify({"title": title, "images": out_images})
@@ -768,11 +789,12 @@ def get_photo_page(item_id: int, chapter: int, page: str):
             return jsonify({"code": 400, "message": "无效的页码"}), 400
         page_num = int(m.group(1))
 
-        title, complete_urls = resolve_chapter_images(item_id, chapter)
-        if page_num < 1 or page_num > len(complete_urls):
+        title, paths = resolve_chapter_paths(item_id, chapter)
+        if page_num < 1 or page_num > len(paths):
             return jsonify({"code": 404, "message": "Page not found"}), 404
 
-        image = fetch_image(complete_urls[page_num - 1])
+        complete_url = get_image_url_by_path(paths[page_num - 1])
+        image = fetch_image(complete_url)
         return build_page_image_response(image, f"{item_id}_{chapter}_{page_num}")
 
     except ApiError as e:

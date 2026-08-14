@@ -126,7 +126,7 @@ GET /photo/<comic_id>/chapter/<chapter>/<page>.jpg?width=600&quality=50&ifPNG=1&
 | `ifPNG` | 为 `1` 时返回 PNG |
 | `ifLVGL` | 为 `1` 时返回 LVGL 预解码二进制（优先级高于 ifPNG） |
 
-图片真实地址（含 token）由服务端缓存 30 分钟，过期后逐页请求时自动重新换取，无需客户端关心 token 时效。
+图片真实地址（含 token）在**逐页请求时**才实时换取：图片路径（mangav4 路径）为稳定标识并缓存 30 分钟，token 不过期问题自然免疫。漫画详情缓存 10 分钟。带 Cookie 的请求均不读不写缓存。
 
 ## 🍪 付费章节与 Cookie
 
@@ -142,6 +142,7 @@ GET /photo/<comic_id>/chapter/<chapter>/<page>.jpg?width=600&quality=50&ifPNG=1&
 
 - 所有 twirp 请求都会先从 `https://api.bilibili.com/x/frontend/finger/spi` 获取 `buvid3/buvid4` 指纹 Cookie（带 6 小时缓存，`code 99` 时自动刷新重试）。
 - 搜索接口使用 WEB 风格参数（`device=pc&platform=web`），详情 / 图片索引 / 图片 token 接口使用 APP 风格参数（`mobi_app=android_comic`）。
+- **惰性 token**：图片列表路由只调 `ComicDetail + GetImageIndex` 生成编号图片 URL；`ImageToken` 在逐页请求时才对单页路径实时调用，上游调用量最小化。
 
 ## ⚠️ 免责声明
 
