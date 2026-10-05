@@ -561,10 +561,9 @@ def build_page_image_response(image, filename_base: str):
 
 
 @app.get("/")
+@app.get("/health")
 def read_root():
-    return """
-it works!
-    """
+    return jsonify(status="ok", source="BilibiliManga")
 
 
 @app.get("/debug/headers")
@@ -630,6 +629,7 @@ def config():
                 "photoPath": "/photo/<id>/chapter/<chapter>",
                 "searchPath": "/search/<text>/<page>",
                 "type": "bilibili",
+                "idType": "numeric",
             },
         }
     )
