@@ -92,3 +92,6 @@ edgeone pages dev
 ## 📄 许可证
 
 MIT License
+# 三平台部署更新
+
+统一核心、惰性 token/CPX、鉴权缓存隔离和部署步骤见 [部署说明](docs/DEPLOYMENT.md)。
