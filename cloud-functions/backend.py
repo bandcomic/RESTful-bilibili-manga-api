@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -9,7 +10,7 @@ from threading import Lock
 from urllib.parse import unquote, urlencode
 
 from runtime import http as requests
-from runtime import create_app, public_url, memoize, serve, cache, scope, ApiError as ServiceError
+from runtime import create_app, public_url, memoize, serve, cache, scope, ApiError as ServiceError, _legacy_lvgl_major
 from flask import Flask, Response, g, jsonify, request
 from PIL import Image
 
@@ -310,8 +311,8 @@ def build_image_response(image, filename_base: str, quality: int = 50):
     )
 
 
-def _convert_to_lvgl8(image):
-    """将 PIL Image 转换为 LVGL8 indexed-8 二进制格式"""
+def _convert_to_lvgl8(image, version=8):
+    """将 PIL Image 转换为 LVGL indexed-8 二进制格式（version=8/9）"""
     if image.mode == "RGBA":
         background = Image.new("RGB", image.size, (255, 255, 255))
         background.paste(image, mask=image.split()[-1])
@@ -322,6 +323,8 @@ def _convert_to_lvgl8(image):
     image = image.quantize(colors=256, method=Image.Quantize.MEDIANCUT)
 
     w, h = image.size
+    if not (1 <= w <= 2047 and 1 <= h <= 2047):
+        raise ApiError(413, "LVGL 宽高必须为 1–2047")
 
     raw_palette = image.getpalette()
     palette = []
@@ -334,14 +337,12 @@ def _convert_to_lvgl8(image):
         else:
             palette.append((0, 0, 0))
 
-    cf = 10
-    always_zero = 0
-    reserved = 0
-
-    header_word1 = cf | (always_zero << 5) | (reserved << 8) | (w << 10) | (h << 21)
-
     output = BytesIO()
-    output.write(struct.pack("<I", header_word1))
+    if version == 9:
+        output.write(struct.pack("<BBHHHHH", 0x19, 10, 0, w, h, w, 0))
+    else:
+        header_word1 = 10 | (0 << 5) | (0 << 8) | (w << 10) | (h << 21)
+        output.write(struct.pack("<I", header_word1))
 
     for r, g, b in palette:
         output.write(bytes([b, g, r, 0xFF]))
@@ -539,22 +540,35 @@ def build_page_image_response(image, filename_base: str):
     """正文图片统一处理：缩放 -> LVGL / PNG / JPEG"""
     target_width = int(request.args.get("width", 600))
     quality = int(request.args.get("quality", 50))
+    raw_lvgl = request.args.get("lvgl")
+    if raw_lvgl is None:
+        lvgl_major = _legacy_lvgl_major()
+    elif raw_lvgl in ("8", "9"):
+        lvgl_major = int(raw_lvgl)
+    else:
+        raise ApiError(400, "lvgl 必须为 8 或 9")
 
-    # 等比例缩放（原图小于目标宽度时保持原尺寸）
-    if image.size[0] > target_width:
-        width_percent = target_width / float(image.size[0])
-        target_height = int(float(image.size[1]) * float(width_percent))
-        image = image.resize((target_width, target_height), Image.Resampling.LANCZOS)
+    # 等比缩放（原图小于目标宽度时保持原尺寸），单边不超过 2047
+    ratio = min(1, target_width / float(image.size[0]), 2047 / float(image.size[1]))
+    if ratio < 1:
+        image = image.resize(
+            (max(1, int(image.size[0] * ratio)), max(1, int(image.size[1] * ratio))),
+            Image.Resampling.LANCZOS,
+        )
 
     if is_truthy_arg("ifLVGL"):
-        output_buffer = _convert_to_lvgl8(image)
+        output_buffer = _convert_to_lvgl8(image, lvgl_major)
+        headers = {
+            "Cache-Control": "public, max-age=86400",
+            "Content-Type": "application/octet-stream",
+        }
+        if raw_lvgl is None:
+            headers["Cache-Control"] = "private, no-store"
+            headers["CDN-Cache-Control"] = "private, no-store"
         return Response(
             output_buffer.getvalue(),
             mimetype="application/octet-stream",
-            headers={
-                "Cache-Control": "public, max-age=86400",
-                "Content-Type": "application/octet-stream",
-            },
+            headers=headers,
         )
 
     return build_image_response(image, filename_base, quality)
@@ -630,6 +644,7 @@ def config():
                 "searchPath": "/search/<text>/<page>",
                 "type": "bilibili",
                 "idType": "numeric",
+                "lvgl": True,
             },
         }
     )
@@ -661,7 +676,7 @@ def get_album_info(item_id: int):
                 "name": detail.get("title") or "",
                 "page_count": page_count,
                 "views": detail.get("interact_value") or 0,
-                "cover": f"{api_url}/album/{item_id}/cover",
+                "cover": f"{api_url}/image/cover/{item_id}/cover.jpg",
                 "tags": detail.get("styles") or [],
                 "total_chapters": len(ep_list) or 1,
             }
@@ -752,7 +767,7 @@ def get_search(value, client_page=1):
                 {
                     "comic_id": comic_id,
                     "title": title,
-                    "cover_url": f"{api_url}/album/{comic_id}/cover",
+                    "cover_url": f"{api_url}/image/cover/{comic_id}/cover.jpg",
                     "pages": 0,
                 }
             )
@@ -761,6 +776,11 @@ def get_search(value, client_page=1):
 
     except Exception as e:
         return jsonify({"code": 500, "message": str(e)}), 500
+
+
+@app.get("/image/cover/<int:item_id>/<filename>")
+def get_stable_cover(item_id: int, filename: str):
+    return cached_cover(item_id)
 
 
 @app.get("/photo/<int:item_id>/chapter/<int:chapter>")
@@ -864,6 +884,10 @@ def episode_paths(ep_id):
     return [image["path"] for image in result["data"].get("images") or [] if image.get("path")]
 
 
+def paths_token(paths):
+    return hashlib.sha256("|".join(paths).encode()).hexdigest()[:16]
+
+
 @app.get("/image/episode/<int:ep_id>/<int:page>")
 def stable_episode(ep_id,page):
     def load():
@@ -873,12 +897,22 @@ def stable_episode(ep_id,page):
     return serve(["episode",ep_id,page],load)
 
 
+@app.get("/image/episode/<int:ep_id>/<content_hash>/<int:page>")
+def stable_episode_versioned(ep_id,content_hash,page):
+    def load():
+        paths=episode_paths(ep_id)
+        if paths_token(paths)!=content_hash: raise ServiceError(404,"图片内容版本已变更，请重新获取章节列表")
+        if not 1<=page<=len(paths): raise ServiceError(404,"Page not found")
+        return load_bili_path(paths[page-1])
+    return serve(["episode-versioned",ep_id,content_hash,page],load)
+
+
 def stable_list(item_id,chapter):
     detail,_=get_comic_detail(item_id)
     episodes=get_sorted_ep_list(detail)
     if not 1<=chapter<=len(episodes): raise ServiceError(404,"Chapter not found")
-    ep=episodes[chapter-1]; paths=episode_paths(ep["id"])
-    return jsonify(title=ep.get("title") or ep.get("short_title") or f"Chapter {chapter}",images=[{"url":public_url()+f"/image/episode/{ep['id']}/{page}"} for page in range(1,len(paths)+1)])
+    ep=episodes[chapter-1]; paths=episode_paths(ep["id"]); token=paths_token(paths)
+    return jsonify(title=ep.get("title") or ep.get("short_title") or f"Chapter {chapter}",images=[{"url":public_url()+f"/image/episode/{ep['id']}/{token}/{page}"} for page in range(1,len(paths)+1)])
 
 
 app.view_functions["get_album_cover"] = cached_cover

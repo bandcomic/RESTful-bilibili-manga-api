@@ -70,6 +70,7 @@ edgeone pages dev
 | `quality` | JPEG 质量 / PNG 量化，1-100，默认 50 |
 | `ifPNG` | 为 `1` 时返回 PNG |
 | `ifLVGL` | 为 `1` 时返回 LVGL 预解码二进制（优先级高于 ifPNG） |
+| `lvgl` | LVGL 头版本：`8`（默认）或 `9`；与 `ifLVGL` 配合使用 |
 
 ## 🍪 付费章节与 Cookie
 
