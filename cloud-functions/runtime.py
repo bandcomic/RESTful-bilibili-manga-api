@@ -13,6 +13,7 @@ from collections import OrderedDict
 from functools import wraps
 import requests as network
 from flask import Flask, Response, g, has_request_context, jsonify, request
+from werkzeug.exceptions import HTTPException
 from PIL import Image
 
 VERSION="indexed8-v3"
@@ -253,7 +254,7 @@ def memoize(ttl=300,key=None):
 
 def _flask(name): return Flask(name)
 def create_app(name):
-    app=_flask(name); app.json.ensure_ascii=False; Image.MAX_IMAGE_PIXELS=int(os.environ.get("MAX_IMAGE_PIXELS",32000000))
+    app=_flask(name); app.url_map.strict_slashes=False; app.json.ensure_ascii=False; Image.MAX_IMAGE_PIXELS=int(os.environ.get("MAX_IMAGE_PIXELS",32000000))
     @app.before_request
     def begin(): g.deadline=time.monotonic()+int(os.environ.get("REQUEST_BUDGET_SECONDS",16))
     @app.after_request
@@ -267,6 +268,10 @@ def create_app(name):
             response.set_data(json.dumps({"code":response.status_code,"message":data.get("message") or data.get("error") or "请求失败"},ensure_ascii=False).encode())
         if response.status_code in (429,503): response.headers.setdefault("Retry-After","2")
         return response
+    @app.errorhandler(HTTPException)
+    def http_error(e):
+        message="路由未找到" if e.code==404 else "请求方法不允许" if e.code==405 else (e.description or "请求失败")
+        return jsonify(code=e.code,message=message),e.code
     @app.errorhandler(ApiError)
     def error(e): return jsonify(code=e.status,message=e.message),e.status,{"Retry-After":str(e.retry_after)}
     @app.get("/health/runtime")
